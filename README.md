@@ -56,6 +56,72 @@ Compose reads the root `.env` file. Run `docker compose up -d` after you change 
 | `OWLET_PACKAGE` | `com.owletcare.sleep` | Android package for Firebase requests. |
 | `OWLET_CERT` | Built-in Owlet signing certificate fingerprint | Certificate fingerprint for Firebase requests. |
 
+## Optional local temperature and humidity
+
+Set `OWLET_SENSORS=1` in `.env` and rebuild with `docker compose up -d --build`.
+Polling is disabled by default. When enabled, the native client requests realtime
+telemetry over the existing camera session; it does not open a second media
+connection. The session-authenticated `GET /api/sensors` endpoint returns each
+camera's ID/name and per-field value, availability and age in seconds. It omits
+camera credentials and stream URLs. Temperature is Celsius and humidity is
+percent RH. Unsupported or stale readings have a null value and are unavailable.
+
+To discover the sensors in Home Assistant, configure its MQTT integration and
+set these optional bridge variables in `.env`:
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `OWLET_SENSORS` | `0` | Set `1` to enable local telemetry. |
+| `OWLET_MQTT_HOST` | Empty | MQTT broker hostname; empty disables publishing. |
+| `OWLET_MQTT_PORT` | `1883` | Broker port; set explicitly for TLS. |
+| `OWLET_MQTT_USERNAME` | Empty | Broker login, if required. |
+| `OWLET_MQTT_PASSWORD` | Empty | Broker password; keep `.env` private. |
+| `OWLET_MQTT_TLS` | `0` | Set `1` for TLS with system certificate validation. |
+| `OWLET_MQTT_PREFIX` | `owlet_native` | Unique topic namespace per bridge instance. |
+| `OWLET_MQTT_DISCOVERY_PREFIX` | `homeassistant` | HA discovery prefix. |
+| `OWLET_MQTT_BIRTH_TOPIC` | `homeassistant/status` | HA online announcement topic. |
+
+The bridge publishes two measurement sensors per camera using stable hashed
+camera identifiers. HA can convert temperature to the configured display unit;
+entity names, IDs and room assignments remain editable in HA. Measurements are
+not retained. Retained discovery and availability, a bridge last-will and a
+30-second expiry prevent old readings from appearing current. Each field has its
+own freshness timestamp, cleared when its producer starts or stops. Discovery
+is reannounced when the broker reconnects or HA announces it is online.
+
+The native CLI also accepts `stream --sensors`, emitting bounded `owlet-sensor`
+JSON lines on stderr while stdout remains H.264. Consumers must drain stderr.
+`fake-camera --sensors` returns synthetic readings for tests.
+
+Realtime request `0x3c0` carries four zero bytes; user response `0x3c1` contains
+signed little-endian 32-bit temperature and humidity at offsets 0 and 4 in a
+minimum 16-byte payload. Polling allows one pending request, retries its IO
+sequence on missing ACKs, backs off on missing replies and disables itself for
+the session after an unacknowledged timeout. Valid ranges are -20..60 °C and
+0..100% RH; sentinel/invalid fields become unavailable independently. MQTT work
+runs separately from media processing.
+
+Temperature/humidity were verified on an Owlet Cam running firmware 4.2.11,
+matching the official app while video remained available. Other firmware may
+return unsupported fields. No sensor support is claimed for every camera model.
+
+Protocol references: [realtime telemetry notes](https://github.com/btoth525/Owlet-To-Rtsp/blob/74aae9eb0b4f39b1fb43b4c4d90e78b232a43dd4/native-bridge/docs/owlet-cam-sensors.md)
+and [independent helper](https://github.com/ohlsont/ha-owlet-cam/blob/8f38afd431d04e8fecc0c873feb7527074e5f0d1/helper/src/frame_probe.c).
+
+## Tests
+
+```sh
+cargo test --locked --features dtls --manifest-path owlet-tutk/Cargo.toml
+python -m pip install -r owlet-rtsp/requirements.txt pytest==8.3.4
+python -m pytest -q owlet-rtsp/tests/test_units.py owlet-rtsp/tests/test_login_flow.py owlet-rtsp/tests/test_sensors.py
+```
+
+The tests use synthetic data and cover decoding, retries, response timeouts,
+user/inner dispatch, plain/DTLS loopback and packet-loss video equality, API
+authentication, per-field freshness, feeder separation and MQTT payloads.
+They do not require a camera, cloud account or MQTT broker. Live broker/network
+outage and camera power-cycle behavior have not been validated by these tests.
+
 ## Security
 
 Keep the portal and the media ports on a trusted LAN. The default portal uses HTTP. Set both stream read credentials. Anyone who can reach a stream can read it when these fields are empty.
@@ -68,7 +134,7 @@ For a local deployment that uses an existing MediaMTX instance, configure read a
 
 ## Limits
 
-The client supports video only. It connects on the LAN only. The camera must be reachable by UDP. Sign-in and camera sync require internet access. Hardware testing covered one Owlet camera model, E96LM72, with firmware 4.2.146.
+The client supports video and optional local temperature/humidity telemetry; audio is not implemented. It connects on the LAN only. The camera must be reachable by UDP. Sign-in and camera sync require internet access. Original video hardware testing covered model E96LM72 with firmware 4.2.146; sensor validation on firmware 4.2.11 is described above.
 
 See the protocol notes in [owlet-tutk/spec/](owlet-tutk/spec/).
 

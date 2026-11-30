@@ -91,6 +91,7 @@ fn run_udp(mode: &str) {
         Command::new(BIN)
             .args([
                 "fake-camera",
+                "--sensors",
                 "--ip",
                 "127.0.0.1",
                 "--port",
@@ -136,6 +137,7 @@ fn run_udp(mode: &str) {
         UID,
         PASSWORD,
         &[
+            "--sensors",
             "--out",
             sink.to_str().unwrap(),
             "--security",
@@ -145,6 +147,7 @@ fn run_udp(mode: &str) {
         ],
     );
     success(&normal);
+    assert!(String::from_utf8_lossy(&normal.stderr).contains("owlet-sensor {\"temperature\":22,\"humidity\":45}"));
     let received = fs::read(sink).unwrap();
     assert_eq!(received.len(), source.len());
     assert_eq!(sha256(&received), sha256(&source));
@@ -405,6 +408,7 @@ fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool) {
         security,
         resend,
         start: (0x200, vec![0xab; 2400]),
+        sensors: true,
         ..Config::default()
     };
     let source = fixture();
@@ -423,7 +427,9 @@ fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool) {
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].uid, UID);
     let mut sink = Vec::new();
-    client::stream(client_socket.clone(), &cfg, &mut sink).unwrap();
+    let mut readings = Vec::new();
+    client::stream_with_sensors(client_socket.clone(), &cfg, &mut sink, &mut |v| readings.push(v)).unwrap();
+    assert!(readings.iter().any(|r| r.temperature == Some(22) && r.humidity == Some(45)));
     assert_eq!(hex(&sha256(&sink)), hex(&sha256(&source)));
     assert!(source == sink);
     if resend && security == owlet_tutk::Security::Simple {

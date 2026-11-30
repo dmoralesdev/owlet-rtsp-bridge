@@ -25,6 +25,7 @@ const USAGE: &str = "owlet-tutk search|stream|fake-camera [options]
   --h264 FILE            camera input in Annex B format
   --fps N                camera frames per second (default 15)
   --start-on-login       stream camera input immediately after AV login
+  --sensors              emit bounded local room telemetry JSON on stderr
   --resend               request packet retransmission (stream)
   --loop                 repeat camera input
   --timeout SECONDS      search or handshake timeout (default 5)
@@ -93,6 +94,10 @@ fn run() -> io::Result<()> {
             }
             "--trace" => {
                 cfg.trace = true;
+                continue;
+            }
+            "--sensors" if cmd != "search" => {
+                cfg.sensors = true;
                 continue;
             }
             "--resend" if cmd == "stream" => {
@@ -225,7 +230,10 @@ fn run() -> io::Result<()> {
             } else {
                 Box::new(fs::File::create(output)?)
             };
-            client::stream(socket, &cfg, &mut sink)
+            client::stream_with_sensors(socket, &cfg, &mut sink, &mut |reading| {
+                // Bounded records; portal continuously drains stderr independently.
+                let _ = writeln!(io::stderr().lock(), "{}", reading.event());
+            })
         }
     }
 }

@@ -16,6 +16,12 @@ cargo build --locked --release --features dtls
 - `stream` writes the camera video to standard output, a file, or a TCP connection.
 - `fake-camera` serves a local Annex B H.264 file for tests.
 
+Add `--sensors` to `stream` to request local temperature/humidity telemetry over
+the same session. Bounded `owlet-sensor` JSON records go to stderr; stdout stays
+H.264. Drain stderr while consuming video. `fake-camera --sensors` supplies
+synthetic temperature/humidity responses for loopback tests. Polling is off by
+default; see the root README for protocol fields, freshness and MQTT discovery.
+
 Set `OWLET_TUTK_PASSWORD` and `OWLET_TUTK_AUTHKEY` in the environment for the client. Replace the example UID and IP with the values for your camera.
 
 ```sh
@@ -37,4 +43,4 @@ The vendor-client interop result is in [evidence/vendor_interop_report.json](evi
 
 ## Limits
 
-The client supports LAN video only. Hardware testing covered model E96LM72 with firmware 4.2.146. Audio, two-way talk, and relay streaming are outside the release. See the [camera test record](evidence/real_camera.md).
+The client supports LAN video and optional temperature/humidity telemetry. Original video hardware testing covered model E96LM72 with firmware 4.2.146. Temperature/humidity were additionally verified on an Owlet Cam with firmware 4.2.11; support on other firmware is not guaranteed. Audio, two-way talk, and relay streaming are outside the release. See the [camera test record](evidence/real_camera.md).

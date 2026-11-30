@@ -5,6 +5,7 @@ pub mod device;
 pub mod dtls;
 pub mod iotc;
 pub mod sha256;
+pub mod sensors;
 pub mod transcode;
 
 use std::{
@@ -105,6 +106,7 @@ pub struct Config {
     pub repeat: bool,
     pub resend: bool,
     pub start_on_login: bool,
+    pub sensors: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -126,6 +128,7 @@ impl Default for Config {
             repeat: false,
             resend: av::login::REQUEST_RESEND,
             start_on_login: false,
+            sensors: false,
         }
     }
 }

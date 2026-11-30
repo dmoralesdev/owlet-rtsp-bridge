@@ -324,9 +324,15 @@ fn run_session(s: &Session, cfg: &Config, media: &Media) -> io::Result<()> {
             continue;
         };
         if f.kind == 0 {
-            if let Some((kind, body, number)) = controls.accept(f) {
+            if let Some((subtype, kind, body, number)) = controls.accept(f) {
                 ack.io = number;
-                if !streaming && kind == cfg.start.0 && body == cfg.start.1 {
+                if cfg.sensors && subtype == crate::av::ioctrl::USER && kind == crate::sensors::REQUEST && body == [0; 4] {
+                    let reading = [22i32.to_le_bytes(), 45i32.to_le_bytes(), [0;4], [0;4]].concat();
+                    for packet in tx.control(crate::av::ioctrl::USER, crate::sensors::RESPONSE, &reading)? {
+                        channel.send(&packet)?;
+                    }
+                }
+                if subtype == crate::av::ioctrl::USER && !streaming && kind == cfg.start.0 && body == cfg.start.1 {
                     streaming = true;
                     frame_start = Instant::now();
                 }

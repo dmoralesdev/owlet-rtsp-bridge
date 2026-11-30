@@ -63,6 +63,16 @@ class Settings:
         )
     )
 
+    sensors_enabled: bool = field(default_factory=lambda: os.environ.get("OWLET_SENSORS", "0") == "1")
+    mqtt_host: str = field(default_factory=lambda: os.environ.get("OWLET_MQTT_HOST", ""))
+    mqtt_port: int = field(default_factory=lambda: _int("OWLET_MQTT_PORT", 1883))
+    mqtt_username: str = field(default_factory=lambda: os.environ.get("OWLET_MQTT_USERNAME", ""))
+    mqtt_password: str = field(default_factory=lambda: os.environ.get("OWLET_MQTT_PASSWORD", ""))
+    mqtt_tls: bool = field(default_factory=lambda: os.environ.get("OWLET_MQTT_TLS", "0") == "1")
+    mqtt_prefix: str = field(default_factory=lambda: os.environ.get("OWLET_MQTT_PREFIX", "owlet_native"))
+    mqtt_discovery_prefix: str = field(default_factory=lambda: os.environ.get("OWLET_MQTT_DISCOVERY_PREFIX", "homeassistant"))
+    mqtt_birth_topic: str = field(default_factory=lambda: os.environ.get("OWLET_MQTT_BIRTH_TOPIC", "homeassistant/status"))
+
     session_cookie: str = "owletrtsp"
 
     @property

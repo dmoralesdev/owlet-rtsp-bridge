@@ -208,6 +208,12 @@ fn login(channel: &mut Channel<'_>, cfg: &Config, version: u8, begin: Instant) -
     Err(timeout("AV login timeout (-20011)"))
 }
 pub fn stream(socket: Arc<dyn Datagram>, cfg: &Config, out: &mut dyn Write) -> io::Result<()> {
+    stream_with_sensors(socket, cfg, out, &mut |_| {})
+}
+/// Telemetry callbacks must be fast and must never write into the media sink.
+pub fn stream_with_sensors(socket: Arc<dyn Datagram>, cfg: &Config, out: &mut dyn Write,
+    sensor: &mut dyn FnMut(crate::sensors::Reading)) -> io::Result<()> {
+    let mut poller = crate::sensors::Poller::default();
     let session = connect(Wire::new(socket, cfg), cfg)?;
     let begin = Instant::now();
     let mut channel = Channel::open(&session, cfg, cfg.security)?;
@@ -244,6 +250,12 @@ pub fn stream(socket: Arc<dyn Datagram>, cfg: &Config, out: &mut dyn Write) -> i
             due = Instant::now() + wait;
             wait = (wait * 2).min(Duration::from_secs(30));
         }
+        if started && cfg.sensors {
+            for packet in poller.packets(streaming.elapsed(), &mut tx) {
+                // Sensor transport errors do not terminate the video path.
+                let _ = channel.send(&packet);
+            }
+        }
         if resend {
             if let Some(probe) = link.probe(&mut tx) {
                 channel.send(&probe)?;
@@ -278,6 +290,7 @@ pub fn stream(socket: Arc<dyn Datagram>, cfg: &Config, out: &mut dyn Write) -> i
                 channel.send(&stats)?;
             }
         }
+        if cfg.sensors { poller.acknowledge(&b); }
         if Ack::acknowledges(&b, end_io) {
             started = true;
             continue;
@@ -286,9 +299,14 @@ pub fn stream(socket: Arc<dyn Datagram>, cfg: &Config, out: &mut dyn Write) -> i
             continue;
         };
         if f.kind == 0 {
-            if let Some((kind, body, last)) = controls.accept(f) {
+            if let Some((subtype, kind, body, last)) = controls.accept(f) {
                 ack.io = last;
-                if let Some(reply) = controls.apply_inner(kind, &body, &mut frames, &mut ack) {
+                if cfg.sensors {
+                    if let Some(reading) = poller.receive(subtype, kind, &body, streaming.elapsed()) {
+                        sensor(reading);
+                    }
+                }
+                if let Some(reply) = (subtype == INNER).then(|| controls.apply_inner(kind, &body, &mut frames, &mut ack)).flatten() {
                     for packet in tx.control(INNER, 0x23, &reply)? {
                         channel.send(&packet)?;
                     }

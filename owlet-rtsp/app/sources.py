@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from . import db
+from .sensors import store
 from .settings import settings
 
 Feeder = Callable[[asyncio.StreamWriter, asyncio.Event], Awaitable[None]]
@@ -48,9 +49,13 @@ def native_plan(camera: dict[str, Any]) -> Plan:
     if not camera.get("lan_port") and camera.get("seen_port"):
         command += ["--port-hint", str(camera["seen_port"])]
     cam_id = camera.get("id")
+    if settings.sensors_enabled:
+        command += ["--sensors"]
 
     async def feed(writer: asyncio.StreamWriter, stop: asyncio.Event) -> None:
+        store.reset(cam_id)
         env = os.environ.copy()
+        env.pop("OWLET_MQTT_PASSWORD", None)
         env["OWLET_TUTK_PASSWORD"] = password
         if auth_key:
             env["OWLET_TUTK_AUTHKEY"] = auth_key
@@ -66,6 +71,8 @@ def native_plan(camera: dict[str, Any]) -> Plan:
             tail = ""
             async for line in stream:
                 text = line.decode("utf-8", "replace").strip()
+                if store.consume(cam_id, text):
+                    continue
                 found = re.fullmatch(r"device port (\d+)", text)
                 if found and cam_id is not None:
                     db.remember_port(cam_id, int(found.group(1)))
@@ -95,6 +102,7 @@ def native_plan(camera: dict[str, Any]) -> Plan:
                 pass
             detail = await stderr
             rc = await proc.wait()
+            store.reset(cam_id)
         if not stop.is_set():
             raise SourceUnavailable(detail or f"native client exited ({rc})")
 

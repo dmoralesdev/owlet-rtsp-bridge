@@ -17,6 +17,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import db
+from .sensors import store as sensor_store, publisher as sensor_publisher
 from .media import MediaServer, WorkerManager, path_for
 from .owlet_id import OwletIdClient, OwletIdError, SessionExpired
 from .settings import settings
@@ -50,6 +51,7 @@ async def lifespan(app: FastAPI):
     app.state.worker_lock = asyncio.Lock()
     app.state.sync_error = None
     await server.start()
+    sensor_publisher.start(db.list_cameras)
     task = asyncio.create_task(background_loop())
     try:
         yield
@@ -57,6 +59,7 @@ async def lifespan(app: FastAPI):
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+        await sensor_publisher.stop()
         await manager.shutdown()
         await server.stop()
         db.close()
@@ -198,6 +201,14 @@ async def health() -> dict[str, Any]:
 @app.get("/api/state", dependencies=[Depends(require_auth)])
 async def api_state() -> dict[str, Any]:
     return await state()
+
+
+@app.get("/api/sensors", dependencies=[Depends(require_auth)])
+async def api_sensors() -> dict[str, Any]:
+    return {"enabled": settings.sensors_enabled, "cameras": [
+        {"id": c["id"], "name": c["name"], "sensors": sensor_store.snapshot(c["id"])}
+        for c in db.list_cameras()
+    ]}
 
 
 @app.post("/api/sync")

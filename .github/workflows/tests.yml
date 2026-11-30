@@ -1,0 +1,19 @@
+name: Protocol and portal tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Rust protocol, DTLS and loopback tests
+        run: cargo test --locked --features dtls --manifest-path owlet-tutk/Cargo.toml
+      - name: Portal tests
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -r owlet-rtsp/requirements.txt pytest==8.3.4
+          .venv/bin/python -m pytest -q owlet-rtsp/tests/test_units.py owlet-rtsp/tests/test_login_flow.py owlet-rtsp/tests/test_sensors.py
+      - name: Compose configuration
+        run: docker compose config --quiet
