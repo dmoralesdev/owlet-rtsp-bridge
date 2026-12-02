@@ -96,8 +96,10 @@ JSON lines on stderr while stdout remains H.264. Consumers must drain stderr.
 Realtime request `0x3c0` carries four zero bytes; user response `0x3c1` contains
 signed little-endian 32-bit temperature and humidity at offsets 0 and 4 in a
 minimum 16-byte payload. Polling allows one pending request, retries its IO
-sequence on missing ACKs, backs off on missing replies and disables itself for
-the session after an unacknowledged timeout. Valid ranges are -20..60 °C and
+sequence on missing ACKs and backs off on missing replies. An unacknowledged
+request is retained and retried with 10–60 second capped backoff so temporary
+packet loss cannot permanently disable polling. Late ACKs close sequence gaps
+without refreshing measurements. Valid ranges are -20..60 °C and
 0..100% RH; sentinel/invalid fields become unavailable independently. MQTT work
 runs separately from media processing.
 

@@ -37,6 +37,7 @@ struct Pending {
     sent_at: Duration,
     retry_at: Duration,
     acked: bool,
+    resume_at: Option<Duration>,
 }
 pub(crate) struct Poller {
     pending: Option<Pending>,
@@ -53,15 +54,29 @@ impl Poller {
     pub fn packets(&mut self, now: Duration, tx: &mut Sender) -> Vec<Vec<u8>> {
         if self.disabled { return vec![]; }
         if let Some(p) = &mut self.pending {
-            if now.saturating_sub(p.sent_at) >= DEADLINE {
-                if !p.acked {
-                    // Do not advance IO frame numbers past an unacknowledged gap.
-                    // Disable telemetry for this session, leaving video intact.
-                    self.disabled = true;
+            if let Some(resume) = p.resume_at {
+                if p.acked {
+                    // A late ACK closes the gap, but does not refresh a reading.
+                    self.pending = None;
+                    self.due = resume;
+                    return vec![];
                 }
-                self.pending = None;
+                if now < resume { return vec![]; }
+                // Resume the SAME request: never skip an unacknowledged IO frame.
+                p.resume_at = None;
+                p.sent_at = now;
+                p.retry_at = now;
+            }
+            if now.saturating_sub(p.sent_at) >= DEADLINE {
                 self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
                 self.due = now + self.backoff;
+                if p.acked {
+                    self.pending = None;
+                } else {
+                    // Transient loss must not disable telemetry for the session.
+                    // Keep one bounded request and retry after a capped backoff.
+                    p.resume_at = Some(self.due);
+                }
                 return vec![];
             }
             if !p.acked && now >= p.retry_at {
@@ -79,6 +94,7 @@ impl Poller {
         self.pending = Some(Pending {
             packets: packets.clone(), last: tx.io_packet.wrapping_sub(1),
             sent_at: now, retry_at: now + Duration::from_millis(500), acked: false,
+            resume_at: None,
         });
         packets
     }
@@ -89,7 +105,8 @@ impl Poller {
     }
     pub fn receive(&mut self, subtype: u8, kind: u32, body: &[u8], now: Duration) -> Option<Reading> {
         let p = self.pending.as_mut()?;
-        if subtype != USER || kind != RESPONSE || now.saturating_sub(p.sent_at) >= DEADLINE {
+        if subtype != USER || kind != RESPONSE || p.resume_at.is_some()
+            || now.saturating_sub(p.sent_at) >= DEADLINE {
             return None;
         }
         let reading = Reading::decode(body)?;
@@ -118,7 +135,7 @@ mod tests {
         assert_eq!(Reading::decode(&body(255,255)).unwrap().event(), "owlet-sensor {\"temperature\":null,\"humidity\":null}");
     }
     #[test]
-    fn bounded_retries_preserve_sequence_and_disable_without_ack() {
+    fn lost_requests_resume_without_skipping_io_sequence() {
         let mut p = Poller::default(); let mut tx = Sender::default();
         let first = p.packets(Duration::ZERO, &mut tx);
         let retry = p.packets(Duration::from_millis(500), &mut tx);
@@ -126,8 +143,54 @@ mod tests {
         assert_eq!((a.frame,a.number,a.bytes),(b.frame,b.number,b.bytes));
         assert_ne!(&first[0][4..6], &retry[0][4..6]);
         assert!(p.packets(DEADLINE, &mut tx).is_empty());
-        assert!(p.packets(Duration::from_secs(300), &mut tx).is_empty());
+        assert!(p.packets(Duration::from_secs(11), &mut tx).is_empty());
+        let resumed = p.packets(Duration::from_secs(12), &mut tx);
+        let c = Fragment::parse(&resumed[0]).unwrap();
+        assert_eq!((a.frame,a.number,a.bytes),(c.frame,c.number,c.bytes));
         assert_eq!(tx.io_frame,1);
+        assert!(p.receive(USER,RESPONSE,&body(22,45),Duration::from_secs(12)).is_some());
+        assert!(!p.packets(Duration::from_secs(17),&mut tx).is_empty());
+        assert_eq!(tx.io_frame,2);
+    }
+    #[test]
+    fn repeated_loss_has_capped_backoff_and_bounded_pending_data() {
+        let mut p=Poller::default(); let mut tx=Sender::default();
+        let first=p.packets(Duration::ZERO,&mut tx);
+        let mut attempt=Duration::ZERO;
+        for wait in [10,20,40,60,60,60] {
+            assert!(p.packets(attempt+DEADLINE,&mut tx).is_empty());
+            attempt += DEADLINE + Duration::from_secs(wait);
+            assert!(p.packets(attempt-Duration::from_millis(1),&mut tx).is_empty());
+            let retry=p.packets(attempt,&mut tx);
+            assert_eq!(retry.len(),1);
+            // Only the outer packet sequence changes during a retransmission.
+            assert_eq!(&first[0][8..],&retry[0][8..]);
+            assert_eq!(tx.io_frame,1);
+            assert_eq!(tx.io_packet,1);
+        }
+        assert!(p.receive(USER,RESPONSE,&body(23,46),attempt).is_some());
+    }
+    #[test]
+    fn late_ack_allows_next_request_without_replaying_accepted_frame() {
+        let mut p=Poller::default(); let mut tx=Sender::default();
+        p.packets(Duration::ZERO,&mut tx);
+        p.packets(DEADLINE,&mut tx);
+        let mut ack=Ack::default(); ack.io=0;
+        p.acknowledge(&ack.packet(&mut Sender::default(),0));
+        assert!(p.packets(Duration::from_secs(3),&mut tx).is_empty());
+        assert!(p.packets(Duration::from_secs(11),&mut tx).is_empty());
+        let next=p.packets(Duration::from_secs(12),&mut tx);
+        assert_eq!(Fragment::parse(&next[0]).unwrap().frame,1);
+        assert_eq!(tx.io_frame,2);
+    }
+    #[test]
+    fn response_during_backoff_does_not_publish_stale_measurement() {
+        let mut p=Poller::default(); let mut tx=Sender::default();
+        p.packets(Duration::ZERO,&mut tx);
+        p.packets(DEADLINE,&mut tx);
+        assert!(p.receive(USER,RESPONSE,&body(22,45),Duration::from_secs(3)).is_none());
+        assert!(!p.packets(Duration::from_secs(12),&mut tx).is_empty());
+        assert!(p.receive(USER,RESPONSE,&body(23,46),Duration::from_secs(12)).is_some());
     }
     #[test]
     fn only_valid_user_response_completes_pending_request() {
