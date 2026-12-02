@@ -330,6 +330,17 @@ fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool, s
                     .send((b.to_vec(), self.address))
                     .map_err(io::Error::other)
             };
+            if self.sensor_loss && p.header.opcode == Opcode::ClientData && p.header.dtype == 0 {
+                if let Some(f) = Fragment::parse(&p.payload[12..]) {
+                    if f.kind == 0 && f.flags == 0x70 && f.bytes.get(..4) == Some(&0x3c0u32.to_le_bytes()) {
+                        let mut first = self.first_sensor.lock().unwrap();
+                        if first.get_or_insert_with(std::time::Instant::now).elapsed() < Duration::from_secs(3) {
+                            self.dropped_sensors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             if p.header.opcode == Opcode::DeviceData && p.header.dtype == 0 {
                 let av = &p.payload[12..];
                 // Lose the final ACK for the three-fragment start command once.
@@ -342,14 +353,6 @@ fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool, s
                     return Ok(());
                 }
                 if let Some(f) = Fragment::parse(av) {
-                    if self.sensor_loss && f.kind == 0 && f.flags == 0x70
-                        && f.bytes.get(..4) == Some(&0x3c0u32.to_le_bytes()) {
-                        let mut first = self.first_sensor.lock().unwrap();
-                        if first.get_or_insert_with(std::time::Instant::now).elapsed() < Duration::from_secs(3) {
-                            self.dropped_sensors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return Ok(());
-                        }
-                    }
                     if self.resend
                         && ((f.frame == 3 && f.position == 2)
                             || (f.frame == FRAMES as u32 - 1 && f.position == f.count - 1))
@@ -448,13 +451,21 @@ fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool, s
     assert_eq!(result[0].uid, UID);
     let mut sink = Vec::new();
     let mut readings = Vec::new();
-    client::stream_with_sensors(client_socket.clone(), &cfg, &mut sink, &mut |v| readings.push(v)).unwrap();
+    let mut first_reading = None;
+    client::stream_with_sensors(client_socket.clone(), &cfg, &mut sink, &mut |v| {
+        first_reading.get_or_insert_with(std::time::Instant::now);
+        readings.push(v);
+    }).unwrap();
     assert!(readings.iter().any(|r| r.temperature == Some(22) && r.humidity == Some(45)));
     assert_eq!(hex(&sha256(&sink)), hex(&sha256(&source)));
     assert!(source == sink);
     if sensor_loss {
         // The entire initial two-second request/retry window was lost.
-        assert!(client_socket.dropped_sensors.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+        // Scheduling can reduce the number of retries; recovery timing, rather
+        // than an exact packet count, proves polling resumed after backoff.
+        assert!(client_socket.dropped_sensors.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        let first_request = client_socket.first_sensor.lock().unwrap().unwrap();
+        assert!(first_reading.unwrap().duration_since(first_request) >= Duration::from_secs(10));
     }
     if resend && security == owlet_tutk::Security::Simple {
         assert!(sender
