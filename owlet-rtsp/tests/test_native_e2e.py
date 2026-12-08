@@ -31,6 +31,7 @@ async def wait_until(condition, timeout=20):
 
 
 def test_native_camera_stream(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
     if not os.access(BINARY, os.X_OK):
         pytest.skip(f"Missing release client at {BINARY}. Build owlet-tutk with --features dtls.")
     for tool in ("ffmpeg", "ffprobe"):
