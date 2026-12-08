@@ -38,6 +38,7 @@ pub(crate) struct Controls {
     reset_id: Option<u16>,
 }
 impl Controls {
+    pub fn expected_frame(&self) -> u32 { self.next }
     /// Apply an inner control. A new reset ID needs a 0x23 reply (D_av 4.4).
     pub fn apply_inner(
         &mut self,

@@ -7,6 +7,7 @@ pub const REQUEST: u32 = 0x3c0;
 pub const RESPONSE: u32 = 0x3c1;
 const INTERVAL: Duration = Duration::from_secs(5);
 const DEADLINE: Duration = Duration::from_secs(2);
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq)]
 pub struct Reading {
@@ -44,23 +45,40 @@ pub(crate) struct Poller {
     due: Duration,
     backoff: Duration,
     disabled: bool,
+    began: Option<Duration>,
+    last_response: Option<Duration>,
+    requests: u64,
+    retries: u64,
+    ack_timeouts: u64,
+    reply_timeouts: u64,
 }
 impl Default for Poller {
     fn default() -> Self {
-        Self { pending: None, due: Duration::ZERO, backoff: INTERVAL, disabled: false }
+        Self { pending: None, due: Duration::ZERO, backoff: INTERVAL, disabled: false,
+            began: None, last_response: None, requests: 0, retries: 0, ack_timeouts: 0, reply_timeouts: 0 }
     }
 }
 impl Poller {
+    pub fn failure(&self, now: Duration, limit: Duration, control_gaps: u64) -> Option<String> {
+        let progress = self.last_response.or(self.began)?;
+        if limit.is_zero() || now.saturating_sub(progress) < limit { return None; }
+        Some(format!("sensor response timeout: requests={}, retries={}, ack_timeouts={}, reply_timeouts={}, control_gaps={}",
+            self.requests, self.retries, self.ack_timeouts, self.reply_timeouts, control_gaps))
+    }
     pub fn packets(&mut self, now: Duration, tx: &mut Sender) -> Vec<Vec<u8>> {
         if self.disabled { return vec![]; }
         if let Some(p) = &mut self.pending {
+            if p.acked {
+                // Delivery ACKs and application replies are different events.
+                // Keep the request long enough for a delayed reply to arrive.
+                if now.saturating_sub(p.sent_at) < RESPONSE_DEADLINE { return vec![]; }
+                self.reply_timeouts = self.reply_timeouts.saturating_add(1);
+                self.pending = None;
+                self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
+                self.due = now + self.backoff;
+                return vec![];
+            }
             if let Some(resume) = p.resume_at {
-                if p.acked {
-                    // A late ACK closes the gap, but does not refresh a reading.
-                    self.pending = None;
-                    self.due = resume;
-                    return vec![];
-                }
                 if now < resume { return vec![]; }
                 // Resume the SAME request: never skip an unacknowledged IO frame.
                 p.resume_at = None;
@@ -68,19 +86,15 @@ impl Poller {
                 p.retry_at = now;
             }
             if now.saturating_sub(p.sent_at) >= DEADLINE {
+                self.ack_timeouts = self.ack_timeouts.saturating_add(1);
                 self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
                 self.due = now + self.backoff;
-                if p.acked {
-                    self.pending = None;
-                } else {
-                    // Transient loss must not disable telemetry for the session.
-                    // Keep one bounded request and retry after a capped backoff.
-                    p.resume_at = Some(self.due);
-                }
+                p.resume_at = Some(self.due);
                 return vec![];
             }
             if !p.acked && now >= p.retry_at {
                 p.retry_at = now + Duration::from_millis(500);
+                self.retries = self.retries.saturating_add(1);
                 for packet in &mut p.packets { put16(packet, 4, take(&mut tx.seq)); }
                 return p.packets.clone();
             }
@@ -91,6 +105,8 @@ impl Poller {
             self.disabled = true;
             return vec![];
         };
+        self.began.get_or_insert(now);
+        self.requests = self.requests.saturating_add(1);
         self.pending = Some(Pending {
             packets: packets.clone(), last: tx.io_packet.wrapping_sub(1),
             sent_at: now, retry_at: now + Duration::from_millis(500), acked: false,
@@ -105,11 +121,12 @@ impl Poller {
     }
     pub fn receive(&mut self, subtype: u8, kind: u32, body: &[u8], now: Duration) -> Option<Reading> {
         let p = self.pending.as_mut()?;
-        if subtype != USER || kind != RESPONSE || p.resume_at.is_some()
-            || now.saturating_sub(p.sent_at) >= DEADLINE {
+        if subtype != USER || kind != RESPONSE
+            || now.saturating_sub(p.sent_at) >= RESPONSE_DEADLINE {
             return None;
         }
         let reading = Reading::decode(body)?;
+        self.last_response = Some(now);
         // The response proves the camera accepted the request even if its ACK was lost.
         self.pending = None;
         self.backoff = INTERVAL;
@@ -178,8 +195,9 @@ mod tests {
         let mut ack=Ack::default(); ack.io=0;
         p.acknowledge(&ack.packet(&mut Sender::default(),0));
         assert!(p.packets(Duration::from_secs(3),&mut tx).is_empty());
-        assert!(p.packets(Duration::from_secs(11),&mut tx).is_empty());
-        let next=p.packets(Duration::from_secs(12),&mut tx);
+        assert!(p.packets(Duration::from_secs(10),&mut tx).is_empty());
+        assert!(p.packets(Duration::from_secs(29),&mut tx).is_empty());
+        let next=p.packets(Duration::from_secs(30),&mut tx);
         assert_eq!(Fragment::parse(&next[0]).unwrap().frame,1);
         assert_eq!(tx.io_frame,2);
     }
@@ -188,7 +206,7 @@ mod tests {
         let mut p=Poller::default(); let mut tx=Sender::default();
         p.packets(Duration::ZERO,&mut tx);
         p.packets(DEADLINE,&mut tx);
-        assert!(p.receive(USER,RESPONSE,&body(22,45),Duration::from_secs(3)).is_none());
+        assert!(p.receive(USER,RESPONSE,&body(22,45),RESPONSE_DEADLINE).is_none());
         assert!(!p.packets(Duration::from_secs(12),&mut tx).is_empty());
         assert!(p.receive(USER,RESPONSE,&body(23,46),Duration::from_secs(12)).is_some());
     }
@@ -208,8 +226,66 @@ mod tests {
         p.packets(Duration::ZERO,&mut tx);
         let mut ack=Ack::default(); ack.io=0;
         p.acknowledge(&ack.packet(&mut Sender::default(),0));
-        assert!(p.packets(DEADLINE,&mut tx).is_empty());
-        assert!(p.packets(Duration::from_secs(11),&mut tx).is_empty());
-        assert!(!p.packets(Duration::from_secs(12),&mut tx).is_empty());
+        assert!(p.packets(RESPONSE_DEADLINE,&mut tx).is_empty());
+        assert!(p.packets(Duration::from_secs(19),&mut tx).is_empty());
+        assert!(!p.packets(Duration::from_secs(20),&mut tx).is_empty());
+    }
+
+    #[test]
+    fn delayed_reply_is_accepted_after_ack_deadline() {
+        for acknowledged in [false,true] {
+            let mut p=Poller::default(); let mut tx=Sender::default();
+            p.packets(Duration::ZERO,&mut tx);
+            if acknowledged {
+                let mut ack=Ack::default(); ack.io=0;
+                p.acknowledge(&ack.packet(&mut Sender::default(),0));
+            }
+            p.packets(DEADLINE,&mut tx);
+            assert!(p.receive(USER,RESPONSE,&body(22,45),Duration::from_secs(3)).is_some());
+            assert!(p.packets(Duration::from_secs(7),&mut tx).is_empty());
+            assert!(!p.packets(Duration::from_secs(8),&mut tx).is_empty());
+        }
+    }
+
+    #[test]
+    fn ack_only_and_missing_initial_reply_do_not_keep_watchdog_alive() {
+        let mut p=Poller::default(); let mut tx=Sender::default();
+        let limit=Duration::from_secs(120);
+        assert!(p.failure(limit,limit,0).is_none()); // not started
+        p.packets(Duration::from_secs(5),&mut tx);
+        let mut ack=Ack::default(); ack.io=0;
+        p.acknowledge(&ack.packet(&mut Sender::default(),0));
+        assert!(p.failure(Duration::from_secs(124),limit,0).is_none());
+        assert!(p.failure(Duration::from_secs(125),limit,0).unwrap().starts_with("sensor response timeout:"));
+        assert!(p.failure(Duration::from_secs(500),Duration::ZERO,0).is_none());
+    }
+
+    #[test]
+    fn valid_unsupported_fields_refresh_transport_but_malformed_replies_do_not() {
+        let mut p=Poller::default(); let mut tx=Sender::default();
+        p.packets(Duration::ZERO,&mut tx);
+        assert!(p.receive(USER,RESPONSE,&[0;3],Duration::from_secs(1)).is_none());
+        assert!(p.receive(USER,RESPONSE,&body(255,255),Duration::from_secs(3)).is_some());
+        let limit=Duration::from_secs(120);
+        assert!(p.failure(Duration::from_secs(122),limit,0).is_none());
+        assert!(p.failure(Duration::from_secs(123),limit,0).is_some());
+    }
+
+    #[test]
+    fn lost_reply_frame_blocks_later_replies_until_session_is_reset() {
+        use crate::av::ioctrl::Controls;
+        let mut rx=Controls::default(); let mut camera=Sender::default();
+        let mut p=Poller::default(); let mut tx=Sender::default();
+        p.packets(Duration::ZERO,&mut tx);
+        // Lose response frame 0. ACKs for outgoing requests cannot repair this
+        // independent receive-side gap; even a fresh frame 1 must not skip it.
+        camera.control(USER,RESPONSE,&body(22,45)).unwrap();
+        let next=camera.control(USER,RESPONSE,&body(23,46)).unwrap();
+        assert!(rx.accept(Fragment::parse(&next[0]).unwrap()).is_none());
+        assert_eq!(rx.expected_frame(),0);
+        assert!(p.failure(Duration::from_secs(120),Duration::from_secs(120),1).unwrap().contains("control_gaps=1"));
+        let mut fresh_camera=Sender::default(); let mut fresh_rx=Controls::default();
+        let reply=fresh_camera.control(USER,RESPONSE,&body(23,46)).unwrap();
+        assert!(fresh_rx.accept(Fragment::parse(&reply[0]).unwrap()).is_some());
     }
 }

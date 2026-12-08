@@ -72,6 +72,7 @@ set these optional bridge variables in `.env`:
 | Variable | Default | Use |
 | --- | --- | --- |
 | `OWLET_SENSORS` | `0` | Set `1` to enable local telemetry. |
+| `OWLET_SENSOR_TIMEOUT` | `120` | Reconnect after this many seconds without a well-formed reply; `0` disables the watchdog. |
 | `OWLET_MQTT_HOST` | Empty | MQTT broker hostname; empty disables publishing. |
 | `OWLET_MQTT_PORT` | `1883` | Broker port; set explicitly for TLS. |
 | `OWLET_MQTT_USERNAME` | Empty | Broker login, if required. |
@@ -103,6 +104,22 @@ without refreshing measurements. Valid ranges are -20..60 °C and
 0..100% RH; sentinel/invalid fields become unavailable independently. MQTT work
 runs separately from media processing.
 
+Application replies have a ten-second acceptance window, independent of the
+two-second delivery-ACK deadline. If no well-formed reply arrives within
+`OWLET_SENSOR_TIMEOUT` seconds, the native client closes the session and the
+portal worker reconnects automatically. Video can continue while an ordered
+control reply is missing, so neither video progress nor transport ACKs reset
+this watchdog. Reconnecting briefly interrupts video. Unsupported field values
+in a valid reply keep the session alive while those fields stay unavailable.
+For cameras that never support replies, disable polling or set the timeout to
+zero. The CLI equivalent is `--sensor-timeout N`.
+
+`GET /api/sensors` also includes a `recovery` object per camera: process-lifetime
+count, last timeout age and numeric request/retry/ACK-timeout/reply-timeout/
+control-gap counters. It does not retain arbitrary native stderr. These
+diagnostics distinguish a working video path from stalled telemetry without
+exposing stream URLs or credentials.
+
 Temperature/humidity were verified on an Owlet Cam running firmware 4.2.11,
 matching the official app while video remained available. Other firmware may
 return unsupported fields. No sensor support is claimed for every camera model.
@@ -116,11 +133,17 @@ and [independent helper](https://github.com/ohlsont/ha-owlet-cam/blob/8f38afd431
 cargo test --locked --features dtls --manifest-path owlet-tutk/Cargo.toml
 python -m pip install -r owlet-rtsp/requirements.txt pytest==8.3.4
 python -m pytest -q owlet-rtsp/tests/test_units.py owlet-rtsp/tests/test_login_flow.py owlet-rtsp/tests/test_sensors.py
+# With ffmpeg and ffprobe installed:
+cargo build --locked --release --features dtls --manifest-path owlet-tutk/Cargo.toml
+python -m pytest -q owlet-rtsp/tests/test_native_e2e.py
 ```
 
 The tests use synthetic data and cover decoding, retries, response timeouts,
 user/inner dispatch, plain/DTLS loopback and packet-loss video equality, API
 authentication, per-field freshness, feeder separation and MQTT payloads.
+The native worker test deliberately withholds sensor replies while video runs,
+requires a watchdog restart, then restores replies and verifies fresh telemetry
+and decoded H.264 video through the worker and FFmpeg.
 They do not require a camera, cloud account or MQTT broker. Live broker/network
 outage and camera power-cycle behavior have not been validated by these tests.
 

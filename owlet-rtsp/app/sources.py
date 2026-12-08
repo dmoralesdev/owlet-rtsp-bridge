@@ -50,7 +50,7 @@ def native_plan(camera: dict[str, Any]) -> Plan:
         command += ["--port-hint", str(camera["seen_port"])]
     cam_id = camera.get("id")
     if settings.sensors_enabled:
-        command += ["--sensors"]
+        command += ["--sensors", "--sensor-timeout", str(settings.sensor_timeout)]
 
     async def feed(writer: asyncio.StreamWriter, stop: asyncio.Event) -> None:
         store.reset(cam_id)
@@ -103,6 +103,7 @@ def native_plan(camera: dict[str, Any]) -> Plan:
             detail = await stderr
             rc = await proc.wait()
             store.reset(cam_id)
+            store.record_failure(cam_id, detail)
         if not stop.is_set():
             raise SourceUnavailable(detail or f"native client exited ({rc})")
 

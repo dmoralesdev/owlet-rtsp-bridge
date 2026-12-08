@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from app.media import MediaServer, WorkerManager  # noqa: E402
 from app.settings import settings  # noqa: E402
+from app.sensors import store  # noqa: E402
 
 BINARY = ROOT.parent / "owlet-tutk/target/release/owlet-tutk"
 UID = "FAKECAM0000000000001"
@@ -137,3 +138,77 @@ def test_native_camera_stream(tmp_path, monkeypatch):
     path = settings.data_dir / "native-e2e-report.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+def test_sensor_reply_timeout_restarts_worker_and_recovers(tmp_path, monkeypatch):
+    if not os.access(BINARY, os.X_OK) or not shutil.which("ffmpeg"):
+        pytest.skip("Requires the release DTLS client and ffmpeg")
+    source = tmp_path / "loop.h264"
+    output = tmp_path / "recovered.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=15",
+        "-frames:v", "30", "-c:v", "libx264", "-tune", "zerolatency", "-f", "h264", str(source),
+    ], check=True, timeout=15)
+    monkeypatch.setattr(settings, "owlet_tutk_bin", str(BINARY))
+    monkeypatch.setattr(settings, "sensors_enabled", True)
+    monkeypatch.setattr(settings, "sensor_timeout", 2)
+    manager = WorkerManager(MediaServer())
+    publisher_command = manager._ffmpeg_command
+    monkeypatch.setattr(manager, "_ffmpeg_command", lambda plan, path: [*publisher_command(plan, path)[:-5], "-y", str(output)])
+    clients = []
+    spawn = asyncio.create_subprocess_exec
+
+    async def observe_spawn(*argv, **options):
+        proc = await spawn(*argv, **options)
+        if argv[:2] == (str(BINARY), "stream"):
+            clients.append(proc)
+        return proc
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)
+
+    async def camera(port, sensors):
+        proc = await spawn(str(BINARY), "fake-camera", "--ip", "127.0.0.1", "--port", str(port),
+            "--uid", UID, "--security", "dtls", "--h264", str(source),
+            *([] if sensors else ["--loop"]),
+            *(["--sensors"] if sensors else []),
+            env={**os.environ, "OWLET_TUTK_PASSWORD": PASSWORD, "OWLET_TUTK_AUTHKEY": AUTH_KEY},
+            stdout=asyncio.subprocess.PIPE)
+        ready = await asyncio.wait_for(proc.stdout.readline(), 5)
+        assert ready.startswith(b"listening 127.0.0.1:")
+        return proc, int(ready.rsplit(b":", 1)[1])
+
+    async def run():
+        peer, port = await camera(0, False)  # ACKs and video, but no application replies
+        cam_id = 902
+        store.reset(cam_id)
+        store.recoveries.pop(cam_id, None)
+        try:
+            manager.ensure({"id": cam_id, "dsn": "synthetic-recovery", "tutk_uid": UID,
+                "lan_ip": "127.0.0.1", "lan_port": port, "password": PASSWORD, "auth_key": AUTH_KEY})
+            worker = manager.workers[cam_id]
+            await wait_until(lambda: worker.restarts > 0, timeout=20)
+            assert store.diagnostics(cam_id)["reason"] == "sensor_response_timeout"
+            assert not store.snapshot(cam_id)["temperature"]["available"]
+            assert clients[0].returncode is not None
+            peer.kill(); await peer.wait()
+            peer, _ = await camera(port, True)
+            # Production uses 120 seconds; stop accelerating after the fault test.
+            monkeypatch.setattr(settings, "sensor_timeout", 120)
+            await wait_until(lambda: store.snapshot(cam_id)["humidity"]["available"], timeout=25)
+            assert store.snapshot(cam_id)["temperature"]["value"] == 22
+            assert store.snapshot(cam_id)["humidity"]["value"] == 45
+            assert len(clients) >= 2
+            # Let the finite recovered stream end so ffmpeg flushes its frames.
+            recovered_restarts = worker.restarts
+            await wait_until(lambda: worker.restarts > recovered_restarts, timeout=20)
+            await asyncio.wait_for(manager.drop(cam_id), 5)
+            assert all(proc.returncode is not None for proc in clients)
+            probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-count_frames", "-show_entries", "stream=codec_name,nb_read_frames", "-of", "json", str(output)], timeout=10))
+            assert probe["streams"][0]["codec_name"] == "h264"
+            assert int(probe["streams"][0]["nb_read_frames"]) > 0
+        finally:
+            await manager.shutdown()
+            if peer.returncode is None:
+                peer.kill()
+            await peer.wait()
+    asyncio.run(run())

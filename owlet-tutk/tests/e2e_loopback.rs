@@ -262,18 +262,18 @@ fn dtls_loopback() {
 // This check remains available on build hosts that prohibit UDP bind().
 #[test]
 fn process_local_stream() {
-    run_process_local("process-local", owlet_tutk::Security::Simple, false, false);
+    run_process_local("process-local", owlet_tutk::Security::Simple, false, false, false);
 }
 
 #[cfg(feature = "dtls")]
 #[test]
 fn process_local_dtls() {
-    run_process_local("process-local-dtls", owlet_tutk::Security::Dtls, false, false);
+    run_process_local("process-local-dtls", owlet_tutk::Security::Dtls, false, false, false);
 }
 
 #[test]
 fn process_local_resend() {
-    run_process_local("process-local-resend", owlet_tutk::Security::Simple, true, false);
+    run_process_local("process-local-resend", owlet_tutk::Security::Simple, true, false, false);
 }
 
 #[cfg(feature = "dtls")]
@@ -284,15 +284,21 @@ fn process_local_dtls_resend() {
         owlet_tutk::Security::Dtls,
         true,
         false,
+        false,
     );
 }
 
 #[test]
 fn process_local_sensor_recovery_after_extended_packet_loss() {
-    run_process_local("process-local-sensor-recovery", owlet_tutk::Security::Simple, true, true);
+    run_process_local("process-local-sensor-recovery", owlet_tutk::Security::Simple, true, true, false);
 }
 
-fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool, sensor_loss: bool) {
+#[test]
+fn lost_sensor_replies_require_reconnect_even_while_video_flows() {
+    run_process_local("process-local-reply-loss", owlet_tutk::Security::Simple, true, false, true);
+}
+
+fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool, sensor_loss: bool, reply_loss: bool) {
     use owlet_tutk::{client, device, Config, Datagram};
     use std::{
         io,
@@ -315,6 +321,7 @@ fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool, s
         sensor_loss: bool,
         first_sensor: Mutex<Option<std::time::Instant>>,
         dropped_sensors: std::sync::atomic::AtomicUsize,
+        drop_replies: std::sync::atomic::AtomicBool,
     }
     impl Datagram for Endpoint {
         fn send_to(&self, bytes: &[u8], dest: SocketAddr) -> io::Result<()> {
@@ -353,6 +360,10 @@ fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool, s
                     return Ok(());
                 }
                 if let Some(f) = Fragment::parse(av) {
+                    if self.drop_replies.load(std::sync::atomic::Ordering::Relaxed)
+                        && f.kind == 0 && f.flags == 0x70 && f.bytes.get(..4) == Some(&0x3c1u32.to_le_bytes()) {
+                        return Ok(());
+                    }
                     if self.resend
                         && ((f.frame == 3 && f.position == 2)
                             || (f.frame == FRAMES as u32 - 1 && f.position == f.count - 1))
@@ -416,6 +427,7 @@ fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool, s
             sensor_loss,
             first_sensor: Mutex::new(None),
             dropped_sensors: 0.into(),
+            drop_replies: reply_loss.into(),
         })
     };
     let client_socket = endpoint("127.0.0.1:40000".parse().unwrap(), tx_b, rx_a);
@@ -449,6 +461,21 @@ fn run_process_local(mode: &str, security: owlet_tutk::Security, resend: bool, s
     let result = client::search(client_socket.clone(), &cfg).unwrap();
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].uid, UID);
+    if reply_loss {
+        let mut legacy=cfg.clone();
+        legacy.duration=Some(Duration::from_millis(700));
+        legacy.sensor_timeout=Duration::ZERO;
+        let mut video=Vec::new(); let mut stale=Vec::new();
+        client::stream_with_sensors(client_socket.clone(),&legacy,&mut video,&mut |r| stale.push(r)).unwrap();
+        assert!(!video.is_empty() && stale.is_empty()); // reproduces silent video-only stall
+        let mut recovering=cfg.clone(); recovering.sensor_timeout=Duration::from_millis(700);
+        let reason=client::stream_with_sensors(client_socket.clone(),&recovering,&mut Vec::new(),&mut |_| panic!("reply was dropped")).unwrap_err();
+        assert_eq!(reason.kind(),io::ErrorKind::TimedOut);
+        assert!(reason.to_string().starts_with("sensor response timeout:"));
+        // Simulate the existing worker's retry: a new authenticated session must
+        // restore both telemetry and the complete media stream below.
+        sender.drop_replies.store(false,std::sync::atomic::Ordering::Relaxed);
+    }
     let mut sink = Vec::new();
     let mut readings = Vec::new();
     let mut first_reading = None;

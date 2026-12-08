@@ -64,6 +64,7 @@ class Settings:
     )
 
     sensors_enabled: bool = field(default_factory=lambda: os.environ.get("OWLET_SENSORS", "0") == "1")
+    sensor_timeout: int = field(default_factory=lambda: max(0, _int("OWLET_SENSOR_TIMEOUT", 120)))
     mqtt_host: str = field(default_factory=lambda: os.environ.get("OWLET_MQTT_HOST", ""))
     mqtt_port: int = field(default_factory=lambda: _int("OWLET_MQTT_PORT", 1883))
     mqtt_username: str = field(default_factory=lambda: os.environ.get("OWLET_MQTT_USERNAME", ""))

@@ -5,7 +5,7 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Rust protocol, DTLS and loopback tests
@@ -15,5 +15,13 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install -r owlet-rtsp/requirements.txt pytest==8.3.4
           .venv/bin/python -m pytest -q owlet-rtsp/tests/test_units.py owlet-rtsp/tests/test_login_flow.py owlet-rtsp/tests/test_sensors.py
+      - name: Native worker timeout and recovery
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          cargo build --locked --release --features dtls --manifest-path owlet-tutk/Cargo.toml
+          command -v ffmpeg
+          test -x owlet-tutk/target/release/owlet-tutk
+          .venv/bin/python -m pytest -q owlet-rtsp/tests/test_native_e2e.py
       - name: Compose configuration
         run: docker compose config --quiet

@@ -86,7 +86,7 @@ def test_sensor_api_is_authenticated_and_secret_free(monkeypatch):
     c.cookies.set(settings.session_cookie, "test-session")
     response = c.get("/api/sensors")
     assert response.status_code == 200
-    assert set(response.json()["cameras"][0]) == {"id", "name", "sensors"}
+    assert set(response.json()["cameras"][0]) == {"id", "name", "sensors", "recovery"}
     assert "do-not-export" not in response.text
 
 
@@ -113,6 +113,22 @@ def test_native_feeder_keeps_telemetry_out_of_video_and_resets(monkeypatch):
             await plan.feeder(writer, asyncio.Event())
         assert writer.data == b"\x00\x00\x01\x65payload"
         assert "--sensors" in seen["command"]
+        assert seen["command"][seen["command"].index("--sensor-timeout")+1] == str(settings.sensor_timeout)
         assert "do-not-export" not in str(seen["command"])
         assert sensors.store.snapshot(1)["temperature"]["value"] is None
     asyncio.run(run())
+
+
+def test_recovery_diagnostics_survive_value_reset_and_reject_arbitrary_errors():
+    now = [10]
+    s = sensors.SensorStore(lambda: now[0])
+    failure = "owlet-tutk: sensor response timeout: requests=4, retries=0, ack_timeouts=0, reply_timeouts=3, control_gaps=2"
+    s.record_failure(1, failure)
+    s.reset(1)
+    now[0] = 15
+    assert s.diagnostics(1) == {"count": 1, "reason": "sensor_response_timeout", "requests": 4, "retries": 0, "ack_timeouts": 0, "reply_timeouts": 3, "control_gaps": 2, "age_seconds": 5}
+    for detail in ("rtsp://private:password@example/stream", failure + " secret", "bad password"):
+        s.record_failure(1, detail)
+    assert s.diagnostics(1)["count"] == 1
+    s.record_failure(1, failure)
+    assert s.diagnostics(1)["count"] == 2

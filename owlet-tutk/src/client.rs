@@ -232,6 +232,7 @@ pub fn stream_with_sensors(socket: Arc<dyn Datagram>, cfg: &Config, out: &mut dy
     let mut due = streaming;
     let mut sent = false;
     let mut started = false;
+    let mut control_gaps = 0u64;
     loop {
         if !started && streaming.elapsed() >= cfg.timeout {
             return Err(timeout("start IOCtrl ACK timeout (-20011)"));
@@ -251,6 +252,11 @@ pub fn stream_with_sensors(socket: Arc<dyn Datagram>, cfg: &Config, out: &mut dy
             wait = (wait * 2).min(Duration::from_secs(30));
         }
         if started && cfg.sensors {
+            if let Some(reason) = poller.failure(streaming.elapsed(), cfg.sensor_timeout, control_gaps) {
+                // A healthy video path does not prove the ordered control channel
+                // is progressing. Close it cleanly; the portal starts a new session.
+                return Err(timeout(&reason));
+            }
             for packet in poller.packets(streaming.elapsed(), &mut tx) {
                 // Sensor transport errors do not terminate the video path.
                 let _ = channel.send(&packet);
@@ -299,6 +305,9 @@ pub fn stream_with_sensors(socket: Arc<dyn Datagram>, cfg: &Config, out: &mut dy
             continue;
         };
         if f.kind == 0 {
+            if cfg.sensors && crate::av::packet::newer32(f.frame, controls.expected_frame()) {
+                control_gaps = control_gaps.saturating_add(1);
+            }
             if let Some((subtype, kind, body, last)) = controls.accept(f) {
                 ack.io = last;
                 if cfg.sensors {

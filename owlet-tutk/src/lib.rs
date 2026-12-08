@@ -107,6 +107,9 @@ pub struct Config {
     pub resend: bool,
     pub start_on_login: bool,
     pub sensors: bool,
+    /// No decoded telemetry for this long closes the session for supervisor recovery.
+    /// Zero disables this watchdog (for intentionally unsupported cameras).
+    pub sensor_timeout: Duration,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -129,6 +132,7 @@ impl Default for Config {
             resend: av::login::REQUEST_RESEND,
             start_on_login: false,
             sensors: false,
+            sensor_timeout: Duration::from_secs(120),
         }
     }
 }

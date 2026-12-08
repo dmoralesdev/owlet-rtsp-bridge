@@ -22,6 +22,28 @@ class SensorStore:
     def __init__(self, clock: Callable = time.monotonic):
         self.clock = clock
         self.values: dict[int, dict] = {}
+        self.recoveries: dict[int, dict] = {}
+
+    def record_failure(self, camera_id: int, detail: str) -> None:
+        # Parse ONLY the native client's fixed numeric diagnostic, never arbitrary
+        # stderr that could contain camera credentials or stream URLs.
+        match = re.fullmatch(r"owlet-tutk: sensor response timeout: requests=(\d+), retries=(\d+), ack_timeouts=(\d+), reply_timeouts=(\d+), control_gaps=(\d+)", detail)
+        if not match:
+            return
+        previous = self.recoveries.get(camera_id, {})
+        self.recoveries[camera_id] = {
+            "count": previous.get("count", 0) + 1,
+            "reason": "sensor_response_timeout",
+            "at": self.clock(),
+            **dict(zip(("requests", "retries", "ack_timeouts", "reply_timeouts", "control_gaps"), map(int, match.groups()))),
+        }
+
+    def diagnostics(self, camera_id: int) -> dict:
+        result = dict(self.recoveries.get(camera_id, {"count": 0}))
+        at = result.pop("at", None)
+        if at is not None:
+            result["age_seconds"] = round(max(0, self.clock() - at), 1)
+        return result
 
     def reset(self, camera_id: int) -> None:
         self.values.pop(camera_id, None)

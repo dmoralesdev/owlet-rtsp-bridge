@@ -206,7 +206,8 @@ async def api_state() -> dict[str, Any]:
 @app.get("/api/sensors", dependencies=[Depends(require_auth)])
 async def api_sensors() -> dict[str, Any]:
     return {"enabled": settings.sensors_enabled, "cameras": [
-        {"id": c["id"], "name": c["name"], "sensors": sensor_store.snapshot(c["id"])}
+        {"id": c["id"], "name": c["name"], "sensors": sensor_store.snapshot(c["id"]),
+         "recovery": sensor_store.diagnostics(c["id"])}
         for c in db.list_cameras()
     ]}
 
